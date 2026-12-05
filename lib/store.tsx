@@ -1,6 +1,7 @@
 'use client'
 
-import { createContext, useCallback, useContext, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { supabase } from '@/lib/supabase'
 
 export type ChatMessage = { id: string; from: 'me' | 'them'; text: string; time: string }
 
@@ -24,6 +25,7 @@ type AppStore = {
   addRequest: (request: Omit<HireRequest, 'id' | 'status'>) => void
   unreadNotifications: number
   clearNotifications: () => void
+  loading: boolean
 }
 
 const AppStoreContext = createContext<AppStore | null>(null)
@@ -37,53 +39,149 @@ const AUTO_REPLIES = [
   'Tenho disponibilidade sim. Qual a idade do pequeno e a rotina de vocês?',
 ]
 
+const FAVORITES_ROW_ID = 'me'
+
 export function AppStoreProvider({ children }: { children: React.ReactNode }) {
-  const [favorites, setFavorites] = useState<string[]>(['juliana-santos'])
-  const [chats, setChats] = useState<Record<string, ChatMessage[]>>({
-    'juliana-santos': [
-      { id: 'm1', from: 'me', text: 'Oi Juliana! Vi seu perfil e adorei. Você atende bebês de 6 meses?', time: '09:12' },
-      { id: 'm2', from: 'them', text: 'Oi Mariana! Atendo sim, é a faixa que mais amo cuidar. Podemos conversar?', time: '09:20' },
-    ],
-  })
+  const [favorites, setFavorites] = useState<string[]>([])
+  const [chats, setChats] = useState<Record<string, ChatMessage[]>>({})
   const [requests, setRequests] = useState<HireRequest[]>([])
   const [unreadNotifications, setUnread] = useState(2)
+  const [loading, setLoading] = useState(true)
+  const replyTimers = useRef<number[]>([])
 
-  const isFavorite = useCallback((id: string) => favorites.includes(id), [favorites])
+  useEffect(() => {
+    let cancelled = false
+
+    const load = async () => {
+      const [favResult, chatResult, requestResult] = await Promise.all([
+        supabase.from('favorites').select('nanny_ids').eq('id', FAVORITES_ROW_ID).maybeSingle(),
+        supabase.from('chat_messages').select('id, nanny_id, sender, text, time').order('created_at', { ascending: true }),
+        supabase
+          .from('hire_requests')
+          .select('id, nanny_id, date, period, hours, notes, status')
+          .order('created_at', { ascending: false }),
+      ])
+
+      if (cancelled) return
+
+      if (!favResult.error && favResult.data) {
+        setFavorites(favResult.data.nanny_ids ?? [])
+      }
+
+      if (!chatResult.error && chatResult.data) {
+        const threads: Record<string, ChatMessage[]> = {}
+        for (const row of chatResult.data) {
+          ;(threads[row.nanny_id] ??= []).push({
+            id: row.id,
+            from: row.sender,
+            text: row.text,
+            time: row.time,
+          })
+        }
+        setChats(threads)
+      }
+
+      if (!requestResult.error && requestResult.data) {
+        setRequests(
+          requestResult.data.map((row) => ({
+            id: row.id,
+            nannyId: row.nanny_id,
+            date: row.date,
+            period: row.period,
+            hours: row.hours,
+            notes: row.notes ?? '',
+            status: 'pendente' as const,
+          })),
+        )
+      }
+
+      setLoading(false)
+    }
+
+    load()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => () => replyTimers.current.forEach((t) => window.clearTimeout(t)), [])
 
   const toggleFavorite = useCallback(
     (id: string) => {
-      const next = !favorites.includes(id)
-      setFavorites((prev) => (next ? [...prev, id] : prev.filter((fav) => fav !== id)))
+      let next = false
+      setFavorites((prev) => {
+        next = !prev.includes(id)
+        const updated = next ? [...prev, id] : prev.filter((fav) => fav !== id)
+        supabase
+          .from('favorites')
+          .upsert({ id: FAVORITES_ROW_ID, nanny_ids: updated, updated_at: new Date().toISOString() })
+        return updated
+      })
       return next
     },
-    [favorites],
+    [],
   )
 
   const sendMessage = useCallback((nannyId: string, text: string) => {
     const message: ChatMessage = { id: crypto.randomUUID(), from: 'me', text, time: now() }
     setChats((prev) => ({ ...prev, [nannyId]: [...(prev[nannyId] ?? []), message] }))
-    window.setTimeout(() => {
-      setChats((prev) => {
-        const thread = prev[nannyId] ?? []
-        const reply: ChatMessage = {
-          id: crypto.randomUUID(),
-          from: 'them',
-          text: AUTO_REPLIES[thread.filter((m) => m.from === 'them').length % AUTO_REPLIES.length],
-          time: now(),
+    supabase
+      .from('chat_messages')
+      .insert({ nanny_id: nannyId, sender: 'me', text: message.text, time: message.time })
+      .then(({ data }) => {
+        if (data && data[0]) {
+          const realId = data[0].id as string
+          setChats((prev) => ({
+            ...prev,
+            [nannyId]: (prev[nannyId] ?? []).map((m) =>
+              m.id === message.id ? { ...m, id: realId } : m,
+            ),
+          }))
         }
-        return { ...prev, [nannyId]: [...thread, reply] }
       })
+
+    const timer = window.setTimeout(() => {
+      const reply: ChatMessage = {
+        id: crypto.randomUUID(),
+        from: 'them',
+        text: AUTO_REPLIES[Math.floor(Math.random() * AUTO_REPLIES.length)],
+        time: now(),
+      }
+      supabase
+        .from('chat_messages')
+        .insert({ nanny_id: nannyId, sender: 'them', text: reply.text, time: reply.time })
+      setChats((prev) => ({ ...prev, [nannyId]: [...(prev[nannyId] ?? []), reply] }))
     }, 1400)
+    replyTimers.current.push(timer)
   }, [])
 
   const addRequest = useCallback((request: Omit<HireRequest, 'id' | 'status'>) => {
-    setRequests((prev) => [{ ...request, id: crypto.randomUUID(), status: 'pendente' }, ...prev])
+    const localId = crypto.randomUUID()
+    setRequests((prev) => [{ ...request, id: localId, status: 'pendente' }, ...prev])
+    supabase
+      .from('hire_requests')
+      .insert({
+        nanny_id: request.nannyId,
+        date: request.date,
+        period: request.period,
+        hours: request.hours,
+        notes: request.notes,
+      })
+      .select('id')
+      .then(({ data }) => {
+        if (data && data[0]) {
+          const realId = data[0].id as string
+          setRequests((prev) =>
+            prev.map((r) => (r.id === localId ? { ...r, id: realId } : r)),
+          )
+        }
+      })
   }, [])
 
   const value = useMemo<AppStore>(
     () => ({
       favorites,
-      isFavorite,
+      isFavorite: (id: string) => favorites.includes(id),
       toggleFavorite,
       chats,
       sendMessage,
@@ -91,8 +189,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       addRequest,
       unreadNotifications,
       clearNotifications: () => setUnread(0),
+      loading,
     }),
-    [favorites, isFavorite, toggleFavorite, chats, sendMessage, requests, addRequest, unreadNotifications],
+    [favorites, toggleFavorite, chats, sendMessage, requests, addRequest, unreadNotifications, loading],
   )
 
   return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>
