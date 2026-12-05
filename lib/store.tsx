@@ -1,7 +1,7 @@
 'use client'
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { supabase } from '@/lib/supabase'
+import { getSupabase } from '@/lib/supabase'
 
 export type ChatMessage = { id: string; from: 'me' | 'them'; text: string; time: string }
 
@@ -54,9 +54,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
     const load = async () => {
       const [favResult, chatResult, requestResult] = await Promise.all([
-        supabase.from('favorites').select('nanny_ids').eq('id', FAVORITES_ROW_ID).maybeSingle(),
-        supabase.from('chat_messages').select('id, nanny_id, sender, text, time').order('created_at', { ascending: true }),
-        supabase
+        getSupabase().from('favorites').select('nanny_ids').eq('id', FAVORITES_ROW_ID).maybeSingle(),
+        getSupabase().from('chat_messages').select('id, nanny_id, sender, text, time').order('created_at', { ascending: true }),
+        getSupabase()
           .from('hire_requests')
           .select('id, nanny_id, date, period, hours, notes, status')
           .order('created_at', { ascending: false }),
@@ -112,7 +112,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setFavorites((prev) => {
         next = !prev.includes(id)
         const updated = next ? [...prev, id] : prev.filter((fav) => fav !== id)
-        supabase
+        getSupabase()
           .from('favorites')
           .upsert({ id: FAVORITES_ROW_ID, nanny_ids: updated, updated_at: new Date().toISOString() })
         return updated
@@ -125,7 +125,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const sendMessage = useCallback((nannyId: string, text: string) => {
     const message: ChatMessage = { id: crypto.randomUUID(), from: 'me', text, time: now() }
     setChats((prev) => ({ ...prev, [nannyId]: [...(prev[nannyId] ?? []), message] }))
-    supabase
+    getSupabase()
       .from('chat_messages')
       .insert({ nanny_id: nannyId, sender: 'me', text: message.text, time: message.time })
       .then(({ data }) => {
@@ -147,7 +147,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         text: AUTO_REPLIES[Math.floor(Math.random() * AUTO_REPLIES.length)],
         time: now(),
       }
-      supabase
+      getSupabase()
         .from('chat_messages')
         .insert({ nanny_id: nannyId, sender: 'them', text: reply.text, time: reply.time })
       setChats((prev) => ({ ...prev, [nannyId]: [...(prev[nannyId] ?? []), reply] }))
@@ -158,7 +158,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const addRequest = useCallback((request: Omit<HireRequest, 'id' | 'status'>) => {
     const localId = crypto.randomUUID()
     setRequests((prev) => [{ ...request, id: localId, status: 'pendente' }, ...prev])
-    supabase
+    getSupabase()
       .from('hire_requests')
       .insert({
         nanny_id: request.nannyId,
